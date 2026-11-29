@@ -1,0 +1,32 @@
+{
+	auto_https disable_redirects
+	cert_issuer acme {
+		disable_http_challenge
+	}
+}
+
+# Both DNS records point to this gateway. Only public TCP 443 is required.
+# Caddy must receive PORTWEAVE_KEY through a securely configured environment.
+tunnel.example.com {
+	route /portweave {
+		portweave {
+			node edge {
+				key {$PORTWEAVE_KEY}
+				channels 4
+				max_streams_per_conn 256
+				heartbeat 15s
+				queue_timeout 5s
+				dial_timeout 10s
+				port 8080
+			}
+		}
+	}
+}
+
+app.example.com {
+	# Logical placeholder: the transport uses the tunnel, never this address.
+	reverse_proxy portweave.invalid:80 {
+		transport portweave edge:8080
+		flush_interval -1
+	}
+}

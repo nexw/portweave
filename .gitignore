@@ -1,0 +1,10 @@
+/bin/
+/dist/
+/caddy
+/portweave-agent
+*.key
+*.pem
+.env
+.env.*
+*.test
+coverage.out
