@@ -65,6 +65,12 @@ The reviewed Go `crypto/tls` path exposes early-data support for QUIC, not a swi
 
 HTTP early data is replayable. Credentials, control replacement and business POST requests cannot be assumed safe merely because they are encrypted. RFC 8470 defines the HTTP early-data/retry considerations; accepting replayable mutations without a deliberate policy is not an optimization.
 
+### hikyaku-style PSK early data is a different mechanism
+
+The reviewed hikyaku protocol permits its custom encrypted carrier hello and initial stream data in the same first flight, using an already configured pre-shared key. That does not require a previous TLS session ticket, so the TLS-resumption restriction above must not be generalized to every protocol called “0-RTT”. TCP establishment still costs time, and server replay checks remain necessary.
+
+Portweave's WSS entrance still requires TLS and the WebSocket opening handshake before that byte stream exists. Embedding a PSK protocol inside WSS would not erase those outer handshakes; replacing WSS/TLS with a raw custom carrier would change the Caddy integration and its security model. On already-warm Portweave lanes, optimistic stream setup already avoids a separate application ACK, so a PSK carrier's first-flight advantage does not translate into another saved RTT for each existing-lane request.
+
 ## Handshake model
 
 For new TCP connections using TLS 1.3, no DNS delay, no TLS retry, no packet loss, and no reconnect backoff:
