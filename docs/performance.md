@@ -4,6 +4,8 @@ Portweave is a reverse tunnel for private HTTP services. [hikyaku](https://githu
 
 This comparison is based on the hikyaku README and protocol in the locally reviewed snapshot. It is not a benchmark or an audit of every hikyaku implementation claim. No hikyaku implementation code is incorporated here.
 
+For a focused carrier/handshake analysis, see [HTTP/2 and 0-RTT evaluation](transport-evaluation.md), including a reproducible synthetic latency probe. It distinguishes measured current behavior from proposed changes and does not claim an HTTP/2 benchmark.
+
 ## What is already shared in spirit?
 
 | Principle | Portweave today |
