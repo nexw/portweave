@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -117,6 +118,17 @@ func TestCaddyfileAndSingleListenerReverseProxy(t *testing.T) {
 	}
 	t.Fatal("Caddy end-to-end proxy failed")
 }
+func TestExampleCaddyfile(t *testing.T) {
+	t.Setenv("PORTWEAVE_KEY", "example-test-only")
+	text, err := os.ReadFile("examples/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = caddyconfig.GetAdapter("caddyfile").Adapt(text, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCaddyfileRejectsUnknownOptions(t *testing.T) {
 	text := `http://localhost:18081 {
  route {

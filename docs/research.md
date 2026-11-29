@@ -81,4 +81,4 @@ The monorepo suite covers:
 - Caddyfile parsing and real Caddy single-listener reverse proxy, including offline 503;
 - header fuzz seeds; a longer fuzz run is separate from ordinary go test.
 
-Android/arm64 cannot run Go's race detector. CI is configured to run race detection on Ubuntu; inspect actual CI results rather than assuming configuration equals a passing run. No production load benchmark, extended outage soak or independent security audit has yet been completed.
+Android/arm64 cannot run Go's race detector or fuzzing engine (ordinary fuzz seeds still run as tests). The initial Ubuntu CI run [46226865613](https://github.com/nexw/portweave/actions/runs/46226865613) passed formatting, module verification, vet, the complete race-enabled test suite and an agent build. CI additionally schedules a 10-second header-decoder fuzz run. Inspect the latest CI results rather than assuming configuration equals a passing run. No production load benchmark, extended outage soak or independent security audit has yet been completed.
