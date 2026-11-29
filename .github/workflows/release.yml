@@ -1,0 +1,78 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Validate version tag
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: '[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]'
+      - name: Verify modules
+        run: go mod verify
+      - name: Test with race detector
+        run: go test -race -count=1 -timeout=5m ./...
+      - name: Build Linux amd64 client
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          GOAMD64: v1
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p dist/linux-amd64
+          go build -trimpath -ldflags='-s -w' -o dist/linux-amd64/portweave-agent ./cmd/portweave-agent
+      - name: Verify client
+        run: |
+          dist/linux-amd64/portweave-agent -h
+          go version -m dist/linux-amd64/portweave-agent > dist/linux-amd64/client-build-info.txt
+      - name: Package release
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/linux-amd64/
+          printf 'Portweave client: %s\nCommit: %s\nTarget: linux/amd64 (GOAMD64=v1, CGO_ENABLED=0)\n' \
+            "$VERSION" "$GITHUB_SHA" > dist/linux-amd64/BUILD.txt
+          (cd dist/linux-amd64 && sha256sum portweave-agent > SHA256SUMS)
+          tar -czf "dist/portweave-client-${VERSION}-linux-amd64.tar.gz" -C dist/linux-amd64 .
+          (cd dist && sha256sum "portweave-client-${VERSION}-linux-amd64.tar.gz" > SHA256SUMS)
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portweave-client-${{ github.ref_name }}-linux-amd64
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$VERSION" >/dev/null 2>&1; then
+            prerelease=()
+            if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
+            gh release create "$VERSION" --verify-tag --title "Portweave $VERSION" --generate-notes "${prerelease[@]}"
+          fi
+          gh release upload "$VERSION" "dist/portweave-client-${VERSION}-linux-amd64.tar.gz" dist/SHA256SUMS --clobber

@@ -60,6 +60,19 @@ portweave-agent \
 
 访问 `https://app.example.com`，请求即到达 agent 本地服务。也可用 `-key-file` 读取密钥。
 
+## Releases
+
+在 [GitHub Releases](https://github.com/nexw/portweave/releases) 下载 Linux/amd64 客户端发布包 `portweave-client-<tag>-linux-amd64.tar.gz`，内含 `portweave-agent`、SHA-256 校验文件、构建信息及许可证说明。发布包不包含 Caddy；网关请按上文自行构建。
+
+客户端为静态链接的 Linux/amd64 二进制（`GOAMD64=v1`），解压后可直接部署：
+
+```sh
+sha256sum -c SHA256SUMS  # 在解压目录校验客户端
+./portweave-agent -h
+```
+
+维护者推送 `v` 前缀的版本 tag（首版 `v0.3.0`）后，GitHub Actions 会先运行 race 测试，再构建、验证客户端并创建 Release。预发布 tag（如 `v0.4.0-rc.1`）会标记为 prerelease；失败时请查看 Release workflow 日志。
+
 ## Documentation
 
 [配置与部署](docs/configuration.md) · [设计取舍](docs/design.md) · [协议](docs/protocol.md) · [与 hikyaku 的取舍](docs/performance.md)
