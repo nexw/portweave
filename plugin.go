@@ -160,8 +160,8 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 }
 
 type Transport struct {
-	Node                  string         `json:"node"`
-	Port                  string         `json:"port"`
+	Node                  string         `json:"node,omitempty"`
+	Port                  string         `json:"port,omitempty"`
 	ResponseHeaderTimeout caddy.Duration `json:"response_header_timeout,omitempty"`
 	rt                    *http.Transport
 }
@@ -170,12 +170,15 @@ func (Transport) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{ID: "http.reverse_proxy.transport.portweave", New: func() caddy.Module { return new(Transport) }}
 }
 func (t *Transport) Provision(ctx caddy.Context) error {
-	if t.Node == "" {
-		return errors.New("transport requires a node")
+	// With no explicit target, Caddy's upstream address is the logical node:port.
+	// The fixed-target form remains supported for existing configurations.
+	if (t.Node == "") != (t.Port == "") {
+		return errors.New("specify both node and port, or neither")
 	}
-	id, err := strconv.ParseUint(t.Port, 10, 16)
-	if err != nil || id == 0 {
-		return errors.New("invalid transport port")
+	if t.Node != "" {
+		if _, err := parsePort(t.Port); err != nil {
+			return err
+		}
 	}
 	if t.ResponseHeaderTimeout < 0 {
 		return errors.New("response header timeout cannot be negative")
@@ -185,9 +188,36 @@ func (t *Transport) Provision(ctx caddy.Context) error {
 		return err
 	}
 	gateway := a.(*App).gateway
-	t.rt = &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: time.Duration(t.ResponseHeaderTimeout), DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return gateway.Open(ctx, t.Node, id) }}
+	t.rt = &http.Transport{
+		DisableKeepAlives:     true,
+		ResponseHeaderTimeout: time.Duration(t.ResponseHeaderTimeout),
+		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+			node, port := t.Node, t.Port
+			if node == "" {
+				var err error
+				node, port, err = net.SplitHostPort(address)
+				if err != nil || node == "" {
+					return nil, errors.New("tunnel upstream must be node:port")
+				}
+			}
+			id, err := parsePort(port)
+			if err != nil {
+				return nil, err
+			}
+			// Resolve only through the registry: never DNS or a direct TCP dial.
+			return gateway.Open(ctx, node, id)
+		},
+	}
 	return nil
 }
+func parsePort(port string) (uint64, error) {
+	id, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || id == 0 || strconv.FormatUint(id, 10) != port {
+		return 0, errors.New("invalid transport port")
+	}
+	return id, nil
+}
+
 func (t *Transport) Cleanup() error {
 	if t.rt != nil {
 		t.rt.CloseIdleConnections()
@@ -199,7 +229,6 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// HTTP/1.1 through the already encrypted WSS channel. This is not a generic TCP listener.
 	r := req.Clone(req.Context())
 	r.URL.Scheme = "http"
-	r.URL.Host = "portweave.invalid"
 	resp, err := t.rt.RoundTrip(r)
 	if errors.Is(err, tunnel.ErrUnavailable) || errors.Is(err, tunnel.ErrQueueFull) {
 		body := err.Error()

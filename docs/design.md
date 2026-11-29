@@ -41,6 +41,12 @@ Control loss stops new server-side opens but does not immediately cancel healthy
 
 A Caddy configuration reload creates a new application registry, so it is not the same operation as a protocol-level config update. No seamless Caddy reload claim is made.
 
+## Caddy-native targets
+
+`reverse_proxy edge:8080 { transport portweave }` uses a normal Caddy upstream address as a logical node and port. The transport intercepts dialing before any DNS or TCP connection is attempted and resolves only through the gateway registry. This removes user-visible dummy addresses and avoids adding a second proxy directive or another data-plane layer.
+
+The existing explicit `transport portweave edge:8080` form remains available. It intentionally pins the target regardless of upstream addresses, so it should not be mixed with multiple logical upstreams expecting different nodes. Caddy can select between different logical upstreams in inferred-target mode; Portweave independently selects lanes within each selected node.
+
 ## Capacity and timeouts
 
 The gateway reserves a per-lane stream slot before opening it, selecting the least-active healthy lane. Full pools wait on change notifications, not polling. Queue expiry and offline nodes are retryable 503 conditions. Closing a wrapped stream releases a slot exactly once.
@@ -62,6 +68,10 @@ Shrinking a channel pool closes removed lanes, including any streams on them. Po
 Agent counters include online lanes, active streams, bytes copied and local dial failures. Byte totals are added when a relay direction completes, so they are not a fine-grained live bandwidth meter. Gateway status exposes snapshots via a Go API, with no unauthenticated public status endpoint.
 
 The current Caddy adapter is an HTTP/1.1 reverse proxy transport, not a generic TCP/UDP listener. HTTP keepalive is disabled to keep request/stream ownership simple. WebSocket application upgrades, SSE, extended streaming and arbitrary half-close protocols need dedicated compatibility coverage before stronger claims.
+
+## Performance scope
+
+Persistent multiplexed lanes, least-active selection and fault containment share useful principles with projects such as hikyaku. They are not equivalent to initial 0-RTT, RTT-aware scheduling, adaptive keepalive or stream migration. See [performance](performance.md) for the current feature boundary and a measurement-first approach to further optimization.
 
 ## Deliberate omissions
 

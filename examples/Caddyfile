@@ -24,9 +24,9 @@ tunnel.example.com {
 }
 
 app.example.com {
-	# Logical placeholder: the transport uses the tunnel, never this address.
-	reverse_proxy portweave.invalid:80 {
-		transport portweave edge:8080
+	# Logical node:port, resolved through the tunnel registry, not DNS.
+	reverse_proxy edge:8080 {
+		transport portweave
 		flush_interval -1
 	}
 }

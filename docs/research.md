@@ -58,7 +58,7 @@ At the reviewed snapshots:
 - Original drain handling does not enforce the advertised deadline and does not reset its draining flag on reconnect.
 - Pong timestamp replacement mixes seconds with server nanosecond timestamps, making RTT statistics unreliable.
 - JSON authentication-error classification does not cover every WebSocket policy-close authentication path.
-- A reverse_proxy transport still needs a configured upstream entry. A transport alone, with no upstream, can return “no upstreams available”. Portweave documents a logical placeholder address and tests the actual Caddyfile path.
+- A reverse_proxy transport still needs a configured upstream entry. A transport alone, with no upstream, can return “no upstreams available”. Portweave initially documented a placeholder, then removed that user-facing requirement: `reverse_proxy edge:8080 { transport portweave }` now reads the logical node/port directly from Caddy's upstream. Explicit fixed-target configuration remains supported and tested.
 
 These observations motivate tests and design changes, not a wholesale dismissal of the original projects.
 
@@ -78,7 +78,7 @@ The monorepo suite covers:
 - channel growth/shrink, port revocation;
 - drain while a request runs, heartbeat during drain, deadline abort;
 - authentication/session rejection;
-- Caddyfile parsing and real Caddy single-listener reverse proxy, including offline 503;
+- Caddyfile parsing and real Caddy single-listener reverse proxy, including offline 503, inferred logical targets and both legacy fixed-target forms;
 - header fuzz seeds; a longer fuzz run is separate from ordinary go test.
 
 Android/arm64 cannot run Go's race detector or fuzzing engine (ordinary fuzz seeds still run as tests). The initial Ubuntu CI run [46226865613](https://github.com/nexw/portweave/actions/runs/46226865613) passed formatting, module verification, vet, the complete race-enabled test suite and an agent build. CI additionally schedules a 10-second header-decoder fuzz run. Inspect the latest CI results rather than assuming configuration equals a passing run. No production load benchmark, extended outage soak or independent security audit has yet been completed.

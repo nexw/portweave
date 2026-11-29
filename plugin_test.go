@@ -30,6 +30,17 @@ func free(t *testing.T) string {
 	return ln.Addr().String()
 }
 func TestCaddyfileAndSingleListenerReverseProxy(t *testing.T) {
+	for _, tc := range []struct{ name, upstream, transport string }{
+		{"logical-upstream", "edge:8080", "transport portweave"},
+		{"fixed-target-inline", "portweave.invalid:80", "transport portweave edge:8080"},
+		{"fixed-target-block", "portweave.invalid:80", "transport portweave {\n node edge\n port 8080\n response_header_timeout 5s\n }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testSingleListener(t, tc.upstream, tc.transport) })
+	}
+}
+
+func testSingleListener(t *testing.T, upstream, transport string) {
+	t.Helper()
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != "public.example" {
 			t.Errorf("Host not preserved: %s", r.Host)
@@ -59,12 +70,12 @@ func TestCaddyfileAndSingleListenerReverseProxy(t *testing.T) {
   }
  }
  handle {
-  reverse_proxy portweave.invalid:80 {
-   transport portweave edge:8080
+  reverse_proxy %s {
+   %s
   }
  }
 }
-`, strings.TrimPrefix(ingress, "127.0.0.1:"))
+`, strings.TrimPrefix(ingress, "127.0.0.1:"), upstream, transport)
 	adapter := caddyconfig.GetAdapter("caddyfile")
 	cfg, warnings, err := adapter.Adapt([]byte(text), nil)
 	if err != nil {
@@ -125,6 +136,21 @@ func TestExampleCaddyfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err = caddyconfig.GetAdapter("caddyfile").Adapt(text, nil); err != nil {
+		t.Fatal(err)
+	}
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, snippet, ok := strings.Cut(string(readme), "```caddyfile\n")
+	if !ok {
+		t.Fatal("README has no quick-start Caddyfile")
+	}
+	snippet, _, ok = strings.Cut(snippet, "```")
+	if !ok {
+		t.Fatal("unclosed README code fence")
+	}
+	if _, _, err = caddyconfig.GetAdapter("caddyfile").Adapt([]byte(snippet), nil); err != nil {
 		t.Fatal(err)
 	}
 }
