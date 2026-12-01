@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -53,6 +54,41 @@ func TestNewConfiguresTLSSessionCacheWithoutMutatingCaller(t *testing.T) {
 	}
 	if origTLS.ClientSessionCache != nil {
 		t.Fatal("caller TLSClientConfig was mutated")
+	}
+}
+
+func TestPeerCertificateVerifierRunsOnReconnect(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	httpClient := server.Client()
+	transport := httpClient.Transport.(*http.Transport)
+	transport.DisableKeepAlives = true
+	var verified atomic.Int32
+	transport.TLSClientConfig.VerifyPeerCertificate = func([][]byte, [][]*x509.Certificate) error {
+		verified.Add(1)
+		return nil
+	}
+	c, err := New(Options{
+		URL:  "wss" + strings.TrimPrefix(server.URL, "https"),
+		Node: "edge", Key: "secret",
+		LocalPorts: map[string]string{"8080": "127.0.0.1:8080"},
+		HTTPClient: httpClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		resp, err := c.o.HTTPClient.Get(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	if got := verified.Load(); got != 2 {
+		t.Fatalf("VerifyPeerCertificate called %d times for two connections, want 2", got)
 	}
 }
 

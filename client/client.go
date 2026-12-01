@@ -109,7 +109,8 @@ func New(o Options) (*Client, error) {
 		if ht.TLSClientConfig == nil {
 			ht.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
-		if ht.TLSClientConfig.ClientSessionCache == nil {
+		// Resumed handshakes skip VerifyPeerCertificate. Preserve the caller's opt-in.
+		if ht.TLSClientConfig.ClientSessionCache == nil && ht.TLSClientConfig.VerifyPeerCertificate == nil {
 			ht.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(32)
 		}
 		hc.Transport = ht
