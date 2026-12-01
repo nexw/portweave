@@ -190,6 +190,9 @@ func newSession() (string, error) {
 
 // Open reserves one stream using least-active selection, waiting for capacity
 // without polling. Its reservation is returned exactly once when Close is called.
+// If opening the stream or writing the stream header fails due to a broken lane
+// before any application bytes are sent, the unhealthy lane is evicted and Open
+// retries on another healthy lane within the same dial deadline.
 func (g *Gateway) Open(ctx context.Context, name string, port uint64) (net.Conn, error) {
 	n, ok := g.get(name)
 	if !ok {
@@ -200,18 +203,59 @@ func (g *Gateway) Open(ctx context.Context, name string, port uint64) (net.Conn,
 	n.mu.Unlock()
 	qctx, cancel := context.WithTimeout(ctx, cfg.QueueTimeout)
 	defer cancel()
-	var selected *lane
+	selected, err := reserveLane(ctx, qctx, n, port, true, nil)
+	if err != nil {
+		return nil, err
+	}
+	dctx, dcancel := context.WithTimeout(ctx, cfg.DialTimeout)
+	defer dcancel()
+	var tried map[*lane]struct{}
+	for {
+		c, err := openOnLane(dctx, n, selected, port)
+		if err == nil {
+			return c, nil
+		}
+		if ctx.Err() != nil || dctx.Err() != nil {
+			return nil, err
+		}
+		// Zero application bytes have been sent; evict the broken lane and fail
+		// over to another healthy lane if one is immediately available.
+		n.mu.Lock()
+		if n.lanes[selected.id] == selected {
+			delete(n.lanes, selected.id)
+			n.notify()
+		}
+		n.mu.Unlock()
+		selected.mux.Close()
+		if tried == nil {
+			tried = make(map[*lane]struct{}, 2)
+		}
+		tried[selected] = struct{}{}
+		next, rerr := reserveLane(ctx, qctx, n, port, false, tried)
+		if rerr != nil {
+			return nil, err
+		}
+		selected = next
+	}
+}
+
+func reserveLane(ctx, qctx context.Context, n *node, port uint64, wait bool, exclude map[*lane]struct{}) (*lane, error) {
+	portKey := strconv.FormatUint(port, 10)
 	for {
 		n.mu.Lock()
 		if n.control == nil || n.draining {
 			n.mu.Unlock()
 			return nil, ErrUnavailable
 		}
-		if _, ok := n.cfg.Ports[strconv.FormatUint(port, 10)]; !ok {
+		if _, ok := n.cfg.Ports[portKey]; !ok {
 			n.mu.Unlock()
 			return nil, ErrPort
 		}
+		var selected *lane
 		for _, l := range n.lanes {
+			if _, skip := exclude[l]; skip {
+				continue
+			}
 			if !l.mux.IsClosed() && l.active < n.cfg.MaxStreams && (selected == nil || l.active < selected.active) {
 				selected = l
 			}
@@ -219,7 +263,11 @@ func (g *Gateway) Open(ctx context.Context, name string, port uint64) (net.Conn,
 		if selected != nil {
 			selected.active++
 			n.mu.Unlock()
-			break
+			return selected, nil
+		}
+		if !wait {
+			n.mu.Unlock()
+			return nil, ErrQueueFull
 		}
 		changed := n.changed
 		n.mu.Unlock()
@@ -232,9 +280,10 @@ func (g *Gateway) Open(ctx context.Context, name string, port uint64) (net.Conn,
 			return nil, ErrQueueFull
 		}
 	}
-	release := func() { n.mu.Lock(); selected.active--; n.notify(); n.mu.Unlock() }
-	dctx, dcancel := context.WithTimeout(ctx, cfg.DialTimeout)
-	defer dcancel()
+}
+
+func openOnLane(dctx context.Context, n *node, l *lane, port uint64) (net.Conn, error) {
+	release := func() { n.mu.Lock(); l.active--; n.notify(); n.mu.Unlock() }
 	type result struct {
 		s   *smux.Stream
 		err error
@@ -243,7 +292,7 @@ func (g *Gateway) Open(ctx context.Context, name string, port uint64) (net.Conn,
 	// smux has no context-aware OpenStream. If the caller leaves, a late result
 	// is closed by its owner; no abandoned stream or reservation is retained.
 	go func() {
-		s, err := selected.mux.OpenStream()
+		s, err := l.mux.OpenStream()
 		select {
 		case ready <- result{s, err}:
 		case <-dctx.Done():
@@ -263,7 +312,9 @@ func (g *Gateway) Open(ctx context.Context, name string, port uint64) (net.Conn,
 		}
 		c := &streamConn{Conn: r.s, release: release}
 		stop := context.AfterFunc(dctx, func() { c.Close() })
-		r.s.SetWriteDeadline(time.Now().Add(cfg.DialTimeout))
+		if dl, ok := dctx.Deadline(); ok {
+			r.s.SetWriteDeadline(dl)
+		}
 		err := protocol.WriteHeader(r.s, port)
 		r.s.SetWriteDeadline(time.Time{})
 		if !stop() || err != nil {

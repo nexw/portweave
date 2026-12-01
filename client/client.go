@@ -4,6 +4,7 @@ package client
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,18 +36,22 @@ type Options struct {
 	Logger          *slog.Logger
 }
 type Client struct {
-	o           Options
-	mu          sync.RWMutex
-	ports       map[string]string
-	limit       int
-	active      atomic.Int64
-	draining    atomic.Bool
-	wg          sync.WaitGroup
-	online      atomic.Int64
-	bytesIn     atomic.Int64
-	bytesOut    atomic.Int64
-	dialErrors  atomic.Int64
-	dialTimeout atomic.Int64
+	o              Options
+	mu             sync.RWMutex
+	ports          map[string]string
+	limit          int
+	controlReady   chan struct{}
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	healthyWindow  time.Duration
+	active         atomic.Int64
+	draining       atomic.Bool
+	wg             sync.WaitGroup
+	online         atomic.Int64
+	bytesIn        atomic.Int64
+	bytesOut       atomic.Int64
+	dialErrors     atomic.Int64
+	dialTimeout    atomic.Int64
 }
 
 func New(o Options) (*Client, error) {
@@ -92,8 +97,26 @@ func New(o Options) (*Client, error) {
 	// Never follow redirects with a node credential; caller transport still supports custom CA roots.
 	hc := *o.HTTPClient
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	tr := hc.Transport
+	if tr == nil {
+		if def, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = def.Clone()
+		}
+	} else if ht, ok := tr.(*http.Transport); ok {
+		tr = ht.Clone()
+	}
+	if ht, ok := tr.(*http.Transport); ok {
+		if ht.TLSClientConfig == nil {
+			ht.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		// Resumed handshakes skip VerifyPeerCertificate. Preserve the caller's opt-in.
+		if ht.TLSClientConfig.ClientSessionCache == nil && ht.TLSClientConfig.VerifyPeerCertificate == nil {
+			ht.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(32)
+		}
+		hc.Transport = ht
+	}
 	o.HTTPClient = &hc
-	c := &Client{o: o}
+	c := &Client{o: o, controlReady: make(chan struct{})}
 	c.dialTimeout.Store(int64(o.DialTimeout))
 	return c, nil
 }
@@ -166,14 +189,57 @@ type worker struct {
 	done   chan struct{}
 }
 
+func (c *Client) baseBackoff() time.Duration {
+	if c.initialBackoff > 0 {
+		return c.initialBackoff
+	}
+	return time.Second
+}
+
+func (c *Client) capBackoff() time.Duration {
+	if c.maxBackoff > 0 {
+		return c.maxBackoff
+	}
+	return 15 * time.Second
+}
+
+func (c *Client) healthyAfter(interval time.Duration) time.Duration {
+	if c.healthyWindow > 0 {
+		return c.healthyWindow
+	}
+	return min(30*time.Second, max(interval, time.Second))
+}
+
+func (c *Client) controlWake() <-chan struct{} {
+	c.mu.RLock()
+	ch := c.controlReady
+	c.mu.RUnlock()
+	return ch
+}
+
+func (c *Client) notifyControlReady() {
+	c.mu.Lock()
+	close(c.controlReady)
+	c.controlReady = make(chan struct{})
+	c.mu.Unlock()
+}
+
 func pause(ctx context.Context, base time.Duration) bool {
-	t := time.NewTimer(base/2 + time.Duration(rand.Int64N(int64(base/2)+1)))
+	ok, _ := pauseOrWake(ctx, base, nil)
+	return ok
+}
+
+func pauseOrWake(ctx context.Context, base time.Duration, wake <-chan struct{}) (continued, woke bool) {
+	half := base / 2
+	t := time.NewTimer(half + time.Duration(rand.Int64N(int64(half)+1)))
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
-		return false
+		return false, false
+	case <-wake:
+		return true, true
 	case <-t.C:
-		return true
+		return true, false
 	}
 }
 func (c *Client) Run(ctx context.Context) error {
@@ -190,7 +256,7 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 	defer func() { cancel(); stop(); c.wg.Wait() }()
 	session := ""
-	backoff := time.Second
+	backoff := c.baseBackoff()
 	for runctx.Err() == nil {
 		conn, w, err := c.connect(runctx, hello{Role: "control", Node: c.o.Node, Key: c.o.Key})
 		if err != nil {
@@ -198,7 +264,7 @@ func (c *Client) Run(ctx context.Context) error {
 			if !pause(runctx, backoff) {
 				break
 			}
-			backoff = min(backoff*2, 15*time.Second)
+			backoff = min(backoff*2, c.capBackoff())
 			continue
 		}
 		if w.Session == "" || w.Channels < 1 || w.Channels > 64 {
@@ -242,7 +308,8 @@ func (c *Client) Run(ctx context.Context) error {
 			}
 		}
 		reconcile(w.Channels)
-		backoff = time.Second
+		c.notifyControlReady()
+		connectedAt := time.Now()
 		c.o.Logger.Info("control connected", "node", c.o.Node, "channels", w.Channels)
 		err = c.control(runctx, conn, hb, reconcile)
 		conn.CloseNow()
@@ -251,6 +318,11 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		if err != nil && runctx.Err() == nil {
 			c.o.Logger.Warn("control disconnected; preserving in-flight data while reconnecting")
+		}
+		if time.Since(connectedAt) >= c.healthyAfter(hb) {
+			backoff = c.baseBackoff()
+		} else {
+			backoff = min(backoff*2, c.capBackoff())
 		}
 		if !pause(runctx, backoff) {
 			break
@@ -387,40 +459,55 @@ func (c *Client) dataLoop(ctx context.Context, id int, session string, m *muxCon
 		c.o.Logger.Error("invalid mux config")
 		return
 	}
-	backoff := time.Second
+	backoff := c.baseBackoff()
+	healthyThreshold := c.healthyAfter(cfg.KeepAliveInterval)
 	for ctx.Err() == nil {
-		err = c.data(ctx, id, session, cfg)
+		wake := c.controlWake()
+		connectedFor, connected, err := c.data(ctx, id, session, cfg)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
 			c.o.Logger.Warn("data channel disconnected; retrying", "channel", id)
 		}
-		if !pause(ctx, backoff) {
+		if connected {
+			// Only future control reconnects should wake a lane that was already online.
+			wake = c.controlWake()
+		}
+		if connectedFor >= healthyThreshold {
+			backoff = c.baseBackoff()
+		}
+		ok, woke := pauseOrWake(ctx, backoff, wake)
+		if !ok {
 			return
 		}
-		backoff = min(backoff*2, 15*time.Second)
+		if woke {
+			backoff = c.baseBackoff()
+			continue
+		}
+		backoff = min(backoff*2, c.capBackoff())
 	}
 }
-func (c *Client) data(ctx context.Context, id int, session string, cfg *smux.Config) error {
+func (c *Client) data(ctx context.Context, id int, session string, cfg *smux.Config) (time.Duration, bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	conn, w, err := c.connect(ctx, hello{Role: "data", Node: c.o.Node, Key: c.o.Key, Session: session, ChannelID: id})
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	defer conn.CloseNow()
 	if w.ChannelID == nil || *w.ChannelID != id {
-		return errors.New("data channel ID mismatch")
+		return 0, false, errors.New("data channel ID mismatch")
 	}
 	raw := websocket.NetConn(ctx, conn, websocket.MessageBinary)
 	mux, err := smux.Client(raw, cfg)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	defer mux.Close()
 	stopped := context.AfterFunc(ctx, func() { mux.Close() })
 	defer stopped()
+	connectedAt := time.Now()
 	c.online.Add(1)
 	defer c.online.Add(-1)
 	c.o.Logger.Info("data channel connected", "channel", id)
@@ -428,7 +515,7 @@ func (c *Client) data(ctx context.Context, id int, session string, cfg *smux.Con
 	for {
 		stream, err := mux.AcceptStream()
 		if err != nil {
-			return err
+			return time.Since(connectedAt), true, err
 		}
 		c.mu.RLock()
 		limit := c.limit
